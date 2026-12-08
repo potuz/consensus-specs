@@ -201,7 +201,7 @@ class BeaconBlockBody(ProgressiveContainer):
 #### `BeaconState`
 
 *Note*: This specification gives the PQ material in `validator_pq_registrations`
-and `builder_pq_registrations` no meaning beyond requiring its first 32 bytes to
+and `builder_pq_registrations` no meaning beyond requiring that of a builder to
 be unique. A later fork that migrates to post-quantum signatures will define how
 it is used. These fields are temporary and will be removed after that migration.
 
@@ -627,14 +627,17 @@ def process_operations(state: BeaconState, body: BeaconBlockBody, parent_slot: S
 *Note*: Invalid requests are ignored. Validators with `0x00` or `0x01`
 withdrawal credentials cannot register, and must switch to `0x02` credentials
 before registering. Pending and active validators can register PQ material, as
-long as the request comes from their withdrawal address and the first 32 bytes
-of its PQ data are not already registered. Exited validators cannot register.
+long as the request comes from their withdrawal address. Exited validators
+cannot register.
 
 *Note*: The first 32 bytes of the PQ data are intended for a PQ public key.
 Before accepting a request, the predeploy contract checks a proof of possession
-over them. Because these bytes must be unique, this prevents someone from
-front-running a request by registering the same public key first, which would
-prevent that request from being accepted.
+over them, which names the validator. A public key is therefore registered for a
+validator only with the consent of both the holder of the key and the
+validator's withdrawal address, and nobody can prevent a request from being
+accepted by registering its public key first. Several validators can register
+the same public key, which a later fork may use to place them under the control
+of one node operator.
 
 ```python
 def process_validator_pq_registration_request(
@@ -657,11 +660,6 @@ def process_validator_pq_registration_request(
     # Verify the request comes from the validator's withdrawal address
     if validator.withdrawal_credentials[12:] != request.source_address:
         return
-
-    # Verify the first 32 bytes of the PQ data are not already registered
-    for registration in state.validator_pq_registrations:
-        if registration.pq_data[:32] == request.pq_data[:32]:
-            return
 
     # Overwrite an existing registration for this validator
     for registration in state.validator_pq_registrations:

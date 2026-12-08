@@ -182,6 +182,10 @@ def test_process_validator_pq_registration_request__wrong_source_address(spec, s
 @with_all_phases_from_except(HEZE, [PQ])
 @spec_state_test
 def test_process_validator_pq_registration_request__pq_data_already_registered(spec, state):
+    """
+    Several validators can register the same PQ data, with other withdrawal
+    addresses.
+    """
     set_compounding_withdrawal_address(spec, state, 0, b"\x11" * 20)
     set_compounding_withdrawal_address(spec, state, 1, b"\x44" * 20)
     spec.process_validator_pq_registration_request(
@@ -189,7 +193,15 @@ def test_process_validator_pq_registration_request__pq_data_already_registered(s
     )
     request = prepare_validator_pq_registration_request(spec, state, 1, b"\x22" * 64)
 
-    yield from run_validator_pq_registration_request_processing(spec, state, request, valid=False)
+    yield from run_validator_pq_registration_request_processing(spec, state, request)
+
+    assert [
+        (registration.validator_index, registration.pq_data)
+        for registration in state.validator_pq_registrations
+    ] == [
+        (0, b"\x22" * 64),
+        (1, b"\x22" * 64),
+    ]
 
 
 @with_all_phases_from_except(HEZE, [PQ])
@@ -233,6 +245,10 @@ def test_process_validator_pq_registration_request__overwritten_pq_data_can_be_r
 @with_all_phases_from_except(HEZE, [PQ])
 @spec_state_test
 def test_process_validator_pq_registration_request__first_part_already_registered(spec, state):
+    """
+    Several validators can register the same first part, intended for the
+    public key of a node operator, each with its own second part.
+    """
     set_compounding_withdrawal_address(spec, state, 0, b"\x11" * 20)
     set_compounding_withdrawal_address(spec, state, 1, b"\x44" * 20)
     spec.process_validator_pq_registration_request(
@@ -241,7 +257,15 @@ def test_process_validator_pq_registration_request__first_part_already_registere
     # Same first part, different second part
     request = prepare_validator_pq_registration_request(spec, state, 1, b"\x22" * 32 + b"\x33" * 32)
 
-    yield from run_validator_pq_registration_request_processing(spec, state, request, valid=False)
+    yield from run_validator_pq_registration_request_processing(spec, state, request)
+
+    assert [
+        (registration.validator_index, registration.pq_data)
+        for registration in state.validator_pq_registrations
+    ] == [
+        (0, b"\x22" * 64),
+        (1, b"\x22" * 32 + b"\x33" * 32),
+    ]
 
 
 @with_all_phases_from_except(HEZE, [PQ])

@@ -195,7 +195,7 @@ def test_process_parent_execution_payload__deposit_and_pq_registration(spec, sta
 def test_process_parent_execution_payload__pq_registrations_with_same_pq_data(spec, state):
     """
     Test that when two validators register the same PQ data in one payload,
-    the earlier request is accepted and the later one is ignored.
+    both requests are accepted, in order.
     """
     skip_pq_registrations_ignored(spec)
     set_compounding_withdrawal_credential(spec, state, 0)
@@ -210,7 +210,8 @@ def test_process_parent_execution_payload__pq_registrations_with_same_pq_data(sp
     yield from run_parent_execution_requests_processing(spec, state, requests)
 
     assert [registration.validator_index for registration in state.validator_pq_registrations] == [
-        1
+        1,
+        0,
     ]
 
 
