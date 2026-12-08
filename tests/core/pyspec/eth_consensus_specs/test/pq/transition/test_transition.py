@@ -14,7 +14,7 @@ from eth_consensus_specs.test.helpers.block import (
 from eth_consensus_specs.test.helpers.constants import HEZE, PQ
 from eth_consensus_specs.test.helpers.deposits import prepare_deposit_request
 from eth_consensus_specs.test.helpers.fork_transition import state_transition_across_slots
-from eth_consensus_specs.test.helpers.keys import xmss_pubkeys
+from eth_consensus_specs.test.helpers.keys import node_operator_xmss_pubkey, xmss_pubkeys
 from eth_consensus_specs.test.helpers.pq.attestations import next_epoch_with_attestations
 from eth_consensus_specs.test.helpers.pq.fork import register_xmss_pubkeys
 from eth_consensus_specs.test.helpers.state import state_transition_and_sign_block
@@ -146,10 +146,7 @@ def test_transition_full_last_pre_fork_payload_with_pq_registration(
     blocks, state = _transition_to_pq_after_full_payload(
         spec, post_spec, state, fork_epoch, pre_tag, pre_fork_requests
     )
-    assert (
-        post_spec.get_validator_xmss_pubkey(state, validator_index)
-        == (xmss_pubkeys[validator_index])
-    )
+    assert post_spec.get_validator_xmss_pubkey(state, validator_index) == node_operator_xmss_pubkey
     requests = post_spec.ExecutionRequests(
         deposits=_to_post_fork_deposit_requests(post_spec, deposits),
         validator_pq_registrations=registrations,
@@ -163,10 +160,7 @@ def test_transition_full_last_pre_fork_payload_with_pq_registration(
 
     assert state.latest_block_hash == post_spec.Hash32(b"\x42" * 32)
     assert len(state.pending_deposits) == pre_pending_deposits_len + 1
-    assert (
-        post_spec.get_validator_xmss_pubkey(state, validator_index)
-        == (xmss_pubkeys[validator_index])
-    )
+    assert post_spec.get_validator_xmss_pubkey(state, validator_index) == node_operator_xmss_pubkey
     assert post_spec.get_validator_vrf_root(state, validator_index) != b"\x33" * 32
 
     yield "blocks", blocks
@@ -194,7 +188,9 @@ def test_transition_full_last_pre_fork_payload_with_voluntary_exit(
     requests = post_spec.ExecutionRequests(
         deposits=_to_post_fork_deposit_requests(post_spec, deposits),
         voluntary_exits=post_spec.VoluntaryExitRequests(
-            data=[post_spec.VoluntaryExitRequest(pubkey=xmss_pubkeys[0])]
+            data=[
+                post_spec.VoluntaryExitRequest(pubkey=node_operator_xmss_pubkey, validator_index=0)
+            ]
         ),
     )
 

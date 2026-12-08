@@ -3,7 +3,11 @@ from eth_consensus_specs.test.helpers.constants import (
     PQ,
 )
 from eth_consensus_specs.test.helpers.forks import is_post_pq
-from eth_consensus_specs.test.helpers.keys import get_vrf_root, xmss_builder_pubkeys, xmss_pubkeys
+from eth_consensus_specs.test.helpers.keys import (
+    get_vrf_root,
+    node_operator_xmss_pubkey,
+    xmss_builder_pubkeys,
+)
 
 PQ_FORK_TEST_META_TAGS = {
     "fork": PQ,
@@ -71,7 +75,8 @@ def get_registration_pq_data(xmss_pubkey, vrf_root):
 
 def register_xmss_pubkeys(spec, state, indices=None):
     """
-    Add a PQ registration of each validator's XMSS public key and VRF root.
+    Add a PQ registration of the node operator's XMSS public key and of the
+    validator's VRF root for each validator.
     """
     if indices is None:
         indices = range(len(state.validators))
@@ -79,9 +84,19 @@ def register_xmss_pubkeys(spec, state, indices=None):
         state.validator_pq_registrations.append(
             spec.ValidatorPQRegistration(
                 validator_index=index,
-                pq_data=get_registration_pq_data(xmss_pubkeys[index], get_vrf_root(index)),
+                pq_data=get_registration_pq_data(node_operator_xmss_pubkey, get_vrf_root(index)),
             )
         )
+
+
+def set_node_operator(spec, state, indices, xmss_pubkey):
+    """
+    Put the validators at ``indices`` under the control of the node operator
+    with public key ``xmss_pubkey``, as if they had registered it.
+    """
+    for registration in state.validator_pq_registrations:
+        if registration.validator_index in indices:
+            registration.pq_data = get_registration_pq_data(xmss_pubkey, registration.pq_data[32:])
 
 
 def register_builder_xmss_pubkeys(spec, state, indices=None):

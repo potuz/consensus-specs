@@ -1,5 +1,8 @@
 from eth_consensus_specs.test.helpers.forks import is_post_pq
-from eth_consensus_specs.test.helpers.keys import xmss_privkey_of_builder_privkey
+from eth_consensus_specs.test.helpers.keys import (
+    node_operator_privkey,
+    xmss_privkey_of_builder_privkey,
+)
 from eth_consensus_specs.utils import bls, xmss
 
 # The leaf at which tests sign every XMSS message. Verification accepts a
@@ -10,9 +13,10 @@ XMSS_TEST_LEAF_INDEX = 1
 def get_xmss_privkey(privkey):
     """
     The XMSS private key that the holder of the BLS test key ``privkey``
-    registered. A builder registers the XMSS key of another test key.
+    registered. A builder registers the XMSS key of another test key, and every
+    validator that of the node operator of the test states.
     """
-    return xmss_privkey_of_builder_privkey.get(privkey, privkey)
+    return xmss_privkey_of_builder_privkey.get(privkey, node_operator_privkey)
 
 
 def sign(spec, privkey, signing_root):
@@ -54,7 +58,7 @@ def get_payload_attestation_message_signature(spec, state, attestation, privkey)
     """
     if is_post_pq(spec):
         return spec.get_payload_attestation_message_signature(
-            state, attestation, privkey, XMSS_TEST_LEAF_INDEX
+            state, attestation, get_xmss_privkey(privkey), XMSS_TEST_LEAF_INDEX
         )
     return spec.get_payload_attestation_message_signature(state, attestation, privkey)
 
@@ -81,10 +85,10 @@ def get_dummy_signature(spec):
 def get_empty_aggregate_signature(spec):
     """
     The signature of no signers: the BLS point at infinity, or from PQ onwards
-    no XMSS signatures.
+    the zero XMSS signature.
     """
     if is_post_pq(spec):
-        return spec.XMSSSignatures()
+        return spec.XMSSSignature()
     return spec.bls.G2_POINT_AT_INFINITY
 
 

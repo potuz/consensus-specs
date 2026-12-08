@@ -591,15 +591,17 @@ def test_multiple_different_proposer_slashings_same_block(spec, state):
 
 
 def check_attester_slashing_effect(spec, pre_state, state, slashed_indices):
+    proposer_index = spec.get_beacon_proposer_index(state)
     for slashed_index in slashed_indices:
         slashed_validator = state.validators[slashed_index]
         assert slashed_validator.slashed
         assert slashed_validator.exit_epoch < spec.FAR_FUTURE_EPOCH
         assert slashed_validator.withdrawable_epoch < spec.FAR_FUTURE_EPOCH
-        # lost whistleblower reward
-        assert get_balance(state, slashed_index) < get_balance(pre_state, slashed_index)
+        # lost whistleblower reward, unless it is the proposer, which gains
+        # the whistleblower rewards of the others
+        if slashed_index != proposer_index:
+            assert get_balance(state, slashed_index) < get_balance(pre_state, slashed_index)
 
-    proposer_index = spec.get_beacon_proposer_index(state)
     # gained whistleblower reward
     assert get_balance(state, proposer_index) > get_balance(pre_state, proposer_index)
 

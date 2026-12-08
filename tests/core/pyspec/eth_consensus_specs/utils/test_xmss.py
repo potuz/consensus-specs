@@ -37,8 +37,13 @@ def test_verify_malformed_signature():
     assert not xmss.Verify(PUBKEY, MESSAGE, SIGNATURE[:-1])
 
 
+def test_leaf_index():
+    assert xmss.LeafIndex(SIGNATURE) == LEAF_INDEX
+
+
 def test_inactive_stubs():
     xmss.xmss_active = False
     assert xmss.Sign(1, LEAF_INDEX, MESSAGE) == xmss.STUB_SIGNATURE
     assert xmss.Verify(OTHER_PUBKEY, MESSAGE, SIGNATURE)
     assert xmss.SkToPk(1) == xmss.StubPk(1)
+    assert xmss.LeafIndex(SIGNATURE) is None

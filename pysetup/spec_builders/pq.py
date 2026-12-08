@@ -46,6 +46,7 @@ get_total_reserve_balance = cache_this(
     def deprecate_presets(cls) -> set[str]:
         return {
             "EPOCHS_PER_SYNC_COMMITTEE_PERIOD",
+            "MAX_ATTESTATIONS_ELECTRA",
             "MAX_ATTESTER_SLASHING_SIZE",
             "MAX_BLS_TO_EXECUTION_CHANGES",
             "MAX_PAYLOAD_ATTESTATIONS",
@@ -93,6 +94,7 @@ get_total_reserve_balance = cache_this(
             "SignedBLSToExecutionChange",
             "SignedVoluntaryExit",
             "SignedContributionAndProof",
+            "SingleAttestation",
             "SyncAggregate",
             "SyncAggregatorSelectionData",
             "SyncCommittee",

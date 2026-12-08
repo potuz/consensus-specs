@@ -1,20 +1,15 @@
 from eth_consensus_specs.test.context import (
-    default_activation_threshold,
-    large_validator_set,
     never_bls,
-    single_phase,
     spec_configured_state_test,
     spec_state_test,
-    spec_test,
-    with_custom_state,
-    with_matching_spec_config,
     with_phases,
-    with_presets,
 )
 from eth_consensus_specs.test.helpers.attestations import build_attestation_data
+from eth_consensus_specs.test.helpers.attester_slashings import get_valid_attester_slashing
 from eth_consensus_specs.test.helpers.block import build_empty_block_for_next_slot
-from eth_consensus_specs.test.helpers.constants import MINIMAL, PQ
+from eth_consensus_specs.test.helpers.constants import PQ
 from eth_consensus_specs.test.helpers.pq.attestations import (
+    get_node_operator_attestation,
     next_epoch_with_attestations,
     state_transition_with_attestations,
 )
@@ -135,100 +130,91 @@ def test_reserve_full_exit_then_attestations_same_epoch(spec, state):
     yield "post", state
 
 
-# Attestations with set aggregation bits across committees and slots
+# Attestation signatures of a block
 #
-# The minimal preset's 64 validators fill at most ``MAX_ATTESTATIONS_ELECTRA``
-# attestations of 8 attesters each, fewer than ``MAX_ATTESTATION_SIGNATURES_PER_BLOCK``,
-# so these tests use a larger validator set, whose slots have 4 committees of 8.
+# An attestation carries one signature and an attester slashing two. The same
+# attestation can be included more than once, so the minimal preset's few
+# validators reach the limit.
 
 
-def build_unsigned_attestation(spec, state, slot, set_bits):
+def run_block_with_attestation_signatures(
+    spec, state, attestation_count, with_slashing=False, valid=True
+):
     """
-    An attestation for ``slot`` over every committee of the slot, with
-    ``set_bits`` aggregation bits set, spread over the committees so that each
-    has an attester, and a zero signature for each.
+    Apply a block with ``attestation_count`` attestations of single validators
+    for the slot before it, and an attester slashing if ``with_slashing``.
     """
-    data = build_attestation_data(spec, state, slot, 0)
-    committee_count = spec.get_committee_count_per_slot(state, spec.compute_epoch_at_slot(slot))
-    sizes = [
-        len(spec.get_beacon_committee(state, slot, spec.CommitteeIndex(index)))
-        for index in range(committee_count)
+    next_slots(spec, state, 1)
+    data = build_attestation_data(spec, state, state.slot, 0)
+    committee = spec.get_beacon_committee(state, data.slot, spec.CommitteeIndex(0))
+    attestations = [
+        get_node_operator_attestation(spec, state, data, [attester]) for attester in committee
     ]
-    assert committee_count <= set_bits <= sum(sizes)
-    # Set the first member of each committee, then the second, and so on
-    positions = sorted(
-        (position, index) for index, size in enumerate(sizes) for position in range(size)
-    )[:set_bits]
-    bits = [
-        (position, index) in positions
-        for index, size in enumerate(sizes)
-        for position in range(size)
-    ]
-    return spec.Attestation(
-        aggregation_bits=spec.AggregationBits(data=bits),
-        data=data,
-        signature=spec.XMSSSignatures(data=b"\x00" * spec.XMSS_SIGNATURE_SIZE * set_bits),
-        committee_bits=spec.CommitteeBits(
-            data=[index < committee_count for index in range(spec.MAX_COMMITTEES_PER_SLOT)]
-        ),
-    )
-
-
-def run_block_with_attestation_bits(spec, state, set_bits_per_slot, valid=True):
-    """
-    Apply a block with one attestation for each of the slots before it, the
-    attestation for the ``i``-th slot back with ``set_bits_per_slot[i]`` set
-    bits.
-    """
-    next_slots(spec, state, len(set_bits_per_slot))
     block = build_empty_block_for_next_slot(spec, state)
-    for offset, set_bits in enumerate(set_bits_per_slot):
-        block.body.attestations.append(
-            build_unsigned_attestation(spec, state, state.slot - offset, set_bits)
+    for index in range(attestation_count):
+        block.body.attestations.append(attestations[index % len(attestations)])
+    if with_slashing:
+        block.body.attester_slashings.append(
+            get_valid_attester_slashing(spec, state, signed_1=True, signed_2=True)
         )
-    total_bits = sum(len(attestation.aggregation_bits) for attestation in block.body.attestations)
-    set_bits = sum(set_bits_per_slot)
-    assert len(block.body.attestations) <= spec.MAX_ATTESTATIONS_ELECTRA
-    assert total_bits > spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK
+    assert len(block.body.attestations) > len(committee)
 
     yield "pre", state
     signed_block = state_transition_and_sign_block(spec, state, block, expect_fail=not valid)
     yield "blocks", [signed_block]
     yield "post", state if valid else None
-    return set_bits
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="sized to the minimal preset's signature limit")
-@spec_test
-@with_custom_state(balances_fn=large_validator_set, threshold_fn=default_activation_threshold)
-@single_phase
-@with_matching_spec_config()
+@spec_state_test
 @never_bls
 def test_attestation_signatures_at_limit(spec, state):
     """
-    A block with exactly ``MAX_ATTESTATION_SIGNATURES_PER_BLOCK`` set
-    aggregation bits, spread over several attestations with more bits in all,
+    A block with exactly ``MAX_ATTESTATION_SIGNATURES_PER_BLOCK`` attestations
     is valid.
     """
-    per_slot = [31, 31, 31, 31, 4]
-    assert sum(per_slot) == spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK
-    yield from run_block_with_attestation_bits(spec, state, per_slot)
+    yield from run_block_with_attestation_signatures(
+        spec, state, spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK
+    )
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="sized to the minimal preset's signature limit")
-@spec_test
-@with_custom_state(balances_fn=large_validator_set, threshold_fn=default_activation_threshold)
-@single_phase
-@with_matching_spec_config()
+@spec_state_test
 @never_bls
 def test_invalid_attestation_signatures_over_limit(spec, state):
     """
-    A block with one set aggregation bit more than
-    ``MAX_ATTESTATION_SIGNATURES_PER_BLOCK``, spread over several attestations
-    each far below it, is invalid.
+    A block with one attestation more than
+    ``MAX_ATTESTATION_SIGNATURES_PER_BLOCK`` is invalid.
     """
-    per_slot = [31, 31, 31, 31, 5]
-    assert sum(per_slot) == spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK + 1
-    yield from run_block_with_attestation_bits(spec, state, per_slot, valid=False)
+    yield from run_block_with_attestation_signatures(
+        spec, state, spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK + 1, valid=False
+    )
+
+
+@with_phases([PQ])
+@spec_state_test
+@never_bls
+def test_attestation_signatures_at_limit_with_slashing(spec, state):
+    """
+    An attester slashing takes the room of two attestations.
+    """
+    yield from run_block_with_attestation_signatures(
+        spec, state, spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK - 2, with_slashing=True
+    )
+
+
+@with_phases([PQ])
+@spec_state_test
+@never_bls
+def test_invalid_attestation_signatures_over_limit_with_slashing(spec, state):
+    """
+    A block within the limit by its attestations alone is invalid when its
+    attester slashing takes it over.
+    """
+    yield from run_block_with_attestation_signatures(
+        spec,
+        state,
+        spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK - 1,
+        with_slashing=True,
+        valid=False,
+    )

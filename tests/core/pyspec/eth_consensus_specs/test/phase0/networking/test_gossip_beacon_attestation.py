@@ -5,6 +5,7 @@ from eth_consensus_specs.test.context import (
     with_all_phases_from_to,
 )
 from eth_consensus_specs.test.helpers.attestations import (
+    get_gossip_attestation_committee_index,
     get_valid_attestation,
     to_single_attestation,
 )
@@ -19,7 +20,7 @@ from eth_consensus_specs.test.helpers.constants import (
 from eth_consensus_specs.test.helpers.fork_choice import (
     get_genesis_forkchoice_store_and_block,
 )
-from eth_consensus_specs.test.helpers.forks import is_post_electra, is_post_gloas
+from eth_consensus_specs.test.helpers.forks import is_post_electra, is_post_gloas, is_post_pq
 from eth_consensus_specs.test.helpers.gossip import (
     get_filename,
     get_seen,
@@ -39,9 +40,7 @@ from eth_consensus_specs.test.helpers.state import (
 def get_correct_subnet_for_attestation(spec, state, attestation):
     """Get the correct subnet for an attestation."""
     committees_per_slot = spec.get_committee_count_per_slot(state, attestation.data.target.epoch)
-    committee_index = (
-        attestation.committee_index if is_post_electra(spec) else attestation.data.index
-    )
+    committee_index = get_gossip_attestation_committee_index(spec, attestation)
     return spec.compute_subnet_for_attestation(
         committees_per_slot, attestation.data.slot, committee_index
     )
@@ -143,7 +142,14 @@ def test_gossip_beacon_attestation__reject_committee_index_out_of_range(spec, st
 
     # Set committee index out of range
     committees_per_slot = spec.get_committee_count_per_slot(state, attestation.data.target.epoch)
-    if is_post_electra(spec):
+    expected_reason = "committee index out of range"
+    if is_post_pq(spec):
+        # A slot has a single committee
+        attestation = to_single_attestation(spec, state, attestation)
+        attestation.committee_bits[0] = False
+        attestation.committee_bits[committees_per_slot] = True
+        expected_reason = "attestation is not for the single committee of its slot"
+    elif is_post_electra(spec):
         attestation = to_single_attestation(spec, state, attestation)
         attestation.committee_index = committees_per_slot + 10
     else:
@@ -168,7 +174,7 @@ def test_gossip_beacon_attestation__reject_committee_index_out_of_range(spec, st
         **kwargs,
     )
     assert result == "reject"
-    assert reason == "committee index out of range"
+    assert reason == expected_reason
 
     yield (
         "messages",
@@ -807,7 +813,10 @@ def test_gossip_beacon_attestation__ignore_already_seen(spec, state):
         **kwargs,
     )
     assert result == "ignore"
-    assert reason == "already seen attestation for this epoch and validator"
+    if is_post_pq(spec):
+        assert reason == "already seen attestation for this slot and node operator"
+    else:
+        assert reason == "already seen attestation for this epoch and validator"
     messages.append(
         {
             "subnet_id": int(subnet_id),

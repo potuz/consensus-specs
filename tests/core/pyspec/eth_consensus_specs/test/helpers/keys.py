@@ -26,6 +26,15 @@ xmss_pubkeys = [
     for index in range(0, len(_xmss_pubkeys_data), xmss.PUBKEY_SIZE)
 ]
 
+# The privkey whose XMSS key each of the XMSS public keys belongs to
+xmss_privkey_of_xmss_pubkey = dict(zip(xmss_pubkeys, privkeys, strict=False))
+
+# From PQ onwards the validators of a test state are under the control of one
+# node operator, unless a test registers other keys. They registered its XMSS
+# public key, and it signs for each of them with the XMSS key of this privkey.
+node_operator_privkey = privkeys[0]
+node_operator_xmss_pubkey = xmss_pubkeys[0]
+
 # Builders sign with the XMSS keys after those of the largest test states, which
 # have 512 validators
 xmss_builder_pubkeys = xmss_pubkeys[512:768]

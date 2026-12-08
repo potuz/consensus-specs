@@ -5,233 +5,164 @@ from eth_consensus_specs.test.context import (
     never_bls,
     spec_state_test,
     with_phases,
-    with_presets,
 )
 from eth_consensus_specs.test.helpers.attestations import (
     build_attestation_data,
     process_attestation,
 )
 from eth_consensus_specs.test.helpers.block import build_empty_block_for_next_slot
-from eth_consensus_specs.test.helpers.constants import MINIMAL, PQ
-from eth_consensus_specs.test.helpers.pq.attestations import get_single_attestations
+from eth_consensus_specs.test.helpers.constants import PQ
+from eth_consensus_specs.test.helpers.keys import privkeys, xmss_pubkeys
+from eth_consensus_specs.test.helpers.pq.attestations import (
+    get_node_operator_attestation,
+    get_node_operator_attestations,
+)
+from eth_consensus_specs.test.helpers.pq.fork import set_node_operator
 from eth_consensus_specs.test.helpers.state import next_slot, state_transition_and_sign_block
 
 
 @contextmanager
-def limits(spec, max_signatures, max_attestations):
+def signature_limit(spec, max_signatures):
     """
-    Lower the per-block limits that ``compute_block_attestations`` reads, so
-    that the minimal preset's few validators can reach them.
+    Lower the per-block limit that ``compute_block_attestations`` reads, so
+    that the minimal preset's few validators can reach it.
     """
-    saved = spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK, spec.MAX_ATTESTATIONS_ELECTRA
+    saved = spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK
     spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK = max_signatures
-    spec.MAX_ATTESTATIONS_ELECTRA = max_attestations
     try:
         yield
     finally:
-        spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK, spec.MAX_ATTESTATIONS_ELECTRA = saved
+        spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK = saved
 
 
-def bits(bitlist):
-    return [bool(bit) for bit in bitlist]
-
-
-def fake_signature(spec, tag):
+def prepare_node_operators(spec, state):
     """
-    A signature distinct for each ``tag``, for tests that run with XMSS off,
-    where every signature verifies.
+    Move to the next slot and put each of the first three members of its
+    committee under the control of a node operator of its own. Return the
+    attestation data for the slot, the committee and the three members.
     """
-    return spec.XMSSSignature(int(tag).to_bytes(4, "little") * (spec.XMSS_SIGNATURE_SIZE // 4))
-
-
-def get_fake_single_attestations(spec, state, data, committee_index, tag_offset=0):
-    """
-    The ``SingleAttestation`` of each member of a committee for ``data``, in
-    committee order, each with its own fake signature.
-    """
-    committee = spec.get_beacon_committee(state, data.slot, committee_index)
-    return [
-        spec.SingleAttestation(
-            committee_index=committee_index,
-            attester_index=index,
-            data=data,
-            signature=fake_signature(spec, tag_offset + index + 1),
-        )
-        for index in committee
-    ]
-
-
-def concat(singles):
-    """
-    The signatures of ``singles`` in the order of their attester indices.
-    """
-    ordered = sorted(singles, key=lambda single: single.attester_index)
-    return b"".join(bytes(single.signature) for single in ordered)
+    next_slot(spec, state)
+    data = build_attestation_data(spec, state, state.slot, 0)
+    committee = list(spec.get_beacon_committee(state, data.slot, spec.CommitteeIndex(0)))
+    assert len(committee) >= 5
+    for key_index, member in enumerate(committee[:3], start=1):
+        set_node_operator(spec, state, [member], xmss_pubkeys[key_index])
+    return data, committee, committee[:3]
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
 @spec_state_test
 @never_bls
-def test_block_attestations_from_single_attestations(spec, state):
+def test_block_attestations_of_node_operators(spec, state):
     """
-    Single attestations received out of order, from two committees, with two
-    votes that differ only in their index and a later repeat with another
-    signature, make one attestation per data, in the order each data was first
-    seen, whose bits follow committee order and whose signatures are the first
-    of each attester, in the order of the indices. The attestations are valid in a
+    The attestations of the node operators for a slot are included as they
+    are, one for each node operator, in the order given. They are valid in a
     block, which credits every attester.
     """
-    next_slot(spec, state)
-    slot = state.slot
-    assert spec.get_committee_count_per_slot(state, spec.get_current_epoch(state)) >= 2
-    head = build_attestation_data(spec, state, slot, 0)
-    other_index = head.copy()
-    other_index.index = 1
-    committee_0 = get_fake_single_attestations(spec, state, head, spec.CommitteeIndex(0))
-    committee_1 = get_fake_single_attestations(spec, state, head, spec.CommitteeIndex(1))
-    other = get_fake_single_attestations(
-        spec, state, other_index, spec.CommitteeIndex(1), tag_offset=1000
-    )[:1]
-    repeat = committee_1[1].copy()
-    repeat.signature = fake_signature(spec, 2000)
-    # The later committee first, then the other vote, then the earlier
-    # committee in reverse, then a repeat with another signature
-    singles = committee_1[1:] + other + committee_0[::-1] + [repeat]
+    data, committee, members = prepare_node_operators(spec, state)
+    attestations = get_node_operator_attestations(spec, state, data)
+    assert len(attestations) == 4
+    for attestation, member in zip(attestations, members, strict=False):
+        assert spec.get_attesting_indices(state, attestation) == {member}
+    assert spec.get_attesting_indices(state, attestations[3]) == set(committee[3:])
 
-    attestations = spec.compute_block_attestations(state, singles)
-
-    assert [attestation.data for attestation in attestations] == [head, other_index]
-    first, second = attestations
-    assert spec.get_committee_indices(first.committee_bits) == [0, 1]
-    assert bits(first.aggregation_bits) == [True] * len(committee_0) + [False] + [True] * (
-        len(committee_1) - 1
-    )
-    assert bytes(first.signature) == concat(committee_0 + committee_1[1:])
-    assert spec.get_committee_indices(second.committee_bits) == [1]
-    assert bits(second.aggregation_bits) == [True] + [False] * (len(committee_1) - 1)
-    assert bytes(second.signature) == concat(other)
+    block_attestations = spec.compute_block_attestations(state, attestations[::-1])
+    assert block_attestations == attestations[::-1]
 
     block = build_empty_block_for_next_slot(spec, state)
-    block.body.attestations = spec.Attestations(data=attestations)
+    block.body.attestations = spec.Attestations(data=block_attestations)
     state_transition_and_sign_block(spec, state, block)
 
-    for single in committee_0 + committee_1[1:] + other:
-        assert state.current_epoch_participation[single.attester_index] != 0
+    for index in committee:
+        assert state.current_epoch_participation[index] != 0
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs committees of at least four")
 @spec_state_test
 @never_bls
-def test_block_attestations_stop_at_limits(spec, state):
+def test_block_attestations_stop_at_limit(spec, state):
     """
-    Single attestations beyond the signature limit are left out, as are those
-    whose data would need an attestation beyond the attestation limit, while
-    later ones with data already included still fit. A repeat takes no room,
-    reaching the signature limit leaves no empty attestation, and no single
-    attestations make no attestations.
+    Attestations beyond the signature limit are left out, one that adds no
+    attester for its data takes no room, and no attestations make none.
     """
-    next_slot(spec, state)
-    slot = state.slot
-    head = build_attestation_data(spec, state, slot, 0)
-    other_head = head.copy()
-    other_head.beacon_block_root = spec.Root(b"\x01" * 32)
-    committee = get_fake_single_attestations(spec, state, head, spec.CommitteeIndex(0))
-    other = get_fake_single_attestations(
-        spec, state, other_head, spec.CommitteeIndex(0), tag_offset=1000
-    )
-    assert len(committee) >= 4
-    repeat = committee[0].copy()
-    repeat.signature = fake_signature(spec, 2000)
+    data, committee, _ = prepare_node_operators(spec, state)
+    attestations = get_node_operator_attestations(spec, state, data)
+    other_data = data.copy()
+    other_data.beacon_block_root = spec.Root(b"\x01" * 32)
+    other = get_node_operator_attestations(spec, state, other_data)
+    # Marks validators that the last attestation marks, for the same data
+    repeat = get_node_operator_attestation(spec, state, data, committee[3:4])
 
-    with limits(spec, max_signatures=3, max_attestations=1):
-        attestations = spec.compute_block_attestations(
-            state, committee[:1] + other[:1] + [repeat] + committee[1:]
+    with signature_limit(spec, 3):
+        block_attestations = spec.compute_block_attestations(
+            state, attestations[3:] + [repeat] + other[:1] + attestations[:3]
         )
-    assert len(attestations) == 1
-    assert attestations[0].data == head
-    assert bits(attestations[0].aggregation_bits) == [True] * 3 + [False] * (len(committee) - 3)
-    assert bytes(attestations[0].signature) == concat(committee[:3])
+    assert block_attestations == attestations[3:] + other[:1] + attestations[:1]
 
-    with limits(spec, max_signatures=2, max_attestations=2):
-        attestations = spec.compute_block_attestations(state, committee[:2] + other[:1])
-    assert [attestation.data for attestation in attestations] == [head]
-    assert bytes(attestations[0].signature) == concat(committee[:2])
+    # The same validators for other data add attesters for that data
+    block_attestations = spec.compute_block_attestations(state, attestations[3:] + other[3:])
+    assert block_attestations == attestations[3:] + other[3:]
+
+    # A subset before the attestation that holds it adds attesters, and so
+    # does the attestation after it
+    block_attestations = spec.compute_block_attestations(state, [repeat] + attestations[3:])
+    assert block_attestations == [repeat] + attestations[3:]
 
     assert spec.compute_block_attestations(state, []) == []
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
 @spec_state_test
 @never_bls
-def test_block_attestations_skip_attester_outside_committee(spec, state):
+def test_block_attestations_skip_invalid_in_state(spec, state):
     """
-    A single attestation whose attester is not in its committee, or whose
-    committee index is out of range, is skipped: it takes no room and does not
-    keep out the attester's valid single attestation that follows.
+    An attestation that is not for the committee of its slot, whose bits do
+    not match the committee, or that marks validators of two node operators,
+    is skipped: it takes no room and does not keep out the valid attestations
+    that follow.
     """
-    next_slot(spec, state)
-    slot = state.slot
-    committees_per_slot = spec.get_committee_count_per_slot(state, spec.get_current_epoch(state))
-    assert committees_per_slot >= 2
-    head = build_attestation_data(spec, state, slot, 0)
-    committee = get_fake_single_attestations(spec, state, head, spec.CommitteeIndex(0))
-    wrong_committee = committee[0].copy()
-    wrong_committee.committee_index = spec.CommitteeIndex(1)
-    # A committee index one past the last of the slot reaches into the next
-    # slot's first committee, so take an attester from there
-    next_attester = spec.get_beacon_committee(state, slot + 1, spec.CommitteeIndex(0))[0]
-    out_of_range = spec.SingleAttestation(
-        committee_index=committees_per_slot,
-        attester_index=next_attester,
-        data=head,
-        signature=fake_signature(spec, 3000),
-    )
-    assert next_attester in spec.get_beacon_committee(state, slot, committees_per_slot)
+    data, _, members = prepare_node_operators(spec, state)
+    attestations = get_node_operator_attestations(spec, state, data)
+    other_committee = attestations[3].copy()
+    other_committee.committee_bits[0] = False
+    other_committee.committee_bits[1] = True
+    no_committee = attestations[3].copy()
+    no_committee.committee_bits[0] = False
+    short_bits = attestations[3].copy()
+    short_bits.aggregation_bits = spec.AggregationBits(data=list(short_bits.aggregation_bits)[:-1])
+    two_node_operators = get_node_operator_attestation(spec, state, data, members[:2], signed=False)
 
-    with limits(spec, max_signatures=2, max_attestations=1):
-        attestations = spec.compute_block_attestations(
-            state, [wrong_committee, out_of_range] + committee
+    with signature_limit(spec, 2):
+        block_attestations = spec.compute_block_attestations(
+            state,
+            [other_committee, no_committee, short_bits, two_node_operators] + attestations,
         )
 
-    assert len(attestations) == 1
-    assert spec.get_committee_indices(attestations[0].committee_bits) == [0]
-    assert bits(attestations[0].aggregation_bits) == [True] * 2 + [False] * (len(committee) - 2)
-    assert bytes(attestations[0].signature) == concat(committee[:2])
+    assert block_attestations == attestations[:2]
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs committees of at least three")
 @spec_state_test
 @always_bls
 def test_block_attestations_skip_signature_of_other_key(spec, state):
     """
-    A single attestation whose signature does not verify against its
-    attester's public key in the state, as when another branch gave the
-    attester another key, is skipped and takes no room. The attestation made
-    of the others is valid.
+    An attestation whose signature does not verify against the public key of
+    its node operator in the state, as when another branch gave its validators
+    another node operator, is skipped and takes no room. The others are valid.
     """
-    next_slot(spec, state)
-    head = build_attestation_data(spec, state, state.slot, 0)
-    members = spec.get_beacon_committee(state, head.slot, spec.CommitteeIndex(0))
-    assert len(members) >= 3
-    committee = get_single_attestations(
-        spec, state, head, spec.CommitteeIndex(0), participants=members[:3]
+    data, committee, members = prepare_node_operators(spec, state)
+    attestations = get_node_operator_attestations(spec, state, data)
+    other_key = get_node_operator_attestation(
+        spec, state, data, members[:1], xmss_privkey=privkeys[2]
     )
-    other_key = committee[0].copy()
-    other_key.signature = committee[2].signature
 
-    with limits(spec, max_signatures=2, max_attestations=1):
-        attestations = spec.compute_block_attestations(state, [other_key] + committee[1:])
+    with signature_limit(spec, 2):
+        block_attestations = spec.compute_block_attestations(state, [other_key] + attestations)
 
-    assert len(attestations) == 1
-    attestation = attestations[0]
-    assert bits(attestation.aggregation_bits) == [False, True, True] + [False] * (len(members) - 3)
-    assert bytes(attestation.signature) == concat(committee[1:3])
+    assert block_attestations == attestations[:2]
 
     next_slot(spec, state)
-    process_attestation(spec, state, attestation)
-    for single in committee[1:3]:
-        assert state.current_epoch_participation[single.attester_index] != 0
+    for attestation in block_attestations:
+        process_attestation(spec, state, attestation)
+    for index in committee:
+        assert (state.current_epoch_participation[index] != 0) == (index in members[:2])

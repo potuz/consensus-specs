@@ -2,93 +2,38 @@ from eth_consensus_specs.test.context import (
     always_bls,
     spec_state_test,
     with_phases,
-    with_presets,
 )
 from eth_consensus_specs.test.helpers.attestations import (
     build_attestation_data,
-    get_attestation_signature,
+    process_attestation,
     run_attestation_processing,
 )
-from eth_consensus_specs.test.helpers.constants import MINIMAL, PQ
-from eth_consensus_specs.test.helpers.keys import privkeys
-from eth_consensus_specs.test.helpers.state import next_slot, next_slots
+from eth_consensus_specs.test.helpers.constants import PQ
+from eth_consensus_specs.test.helpers.keys import (
+    node_operator_privkey,
+    privkeys,
+    xmss_pubkeys,
+)
+from eth_consensus_specs.test.helpers.pq.attestations import get_node_operator_attestation
+from eth_consensus_specs.test.helpers.pq.fork import set_node_operator
+from eth_consensus_specs.test.helpers.signatures import XMSS_TEST_LEAF_INDEX
+from eth_consensus_specs.test.helpers.state import next_slot
+
+# The test key whose XMSS key the other node operator of these tests holds
+OTHER_NODE_OPERATOR = 1
 
 
-def build_attestation(spec, state, slot, attesters):
+def prepare_committee(spec, state):
     """
-    An attestation for ``slot`` by ``attesters``, over the committees that hold
-    them, signed in the order of the attester indices.
+    Move to the next slot and return the attestation data for it and its
+    committee. Attestations for the slot are processed at the slot after.
     """
-    data = build_attestation_data(spec, state, slot, 0)
-    committee_count = spec.get_committee_count_per_slot(state, spec.compute_epoch_at_slot(slot))
-    committees = [
-        spec.get_beacon_committee(state, slot, spec.CommitteeIndex(index))
-        for index in range(committee_count)
-    ]
-    committee_indices = [
-        index
-        for index, committee in enumerate(committees)
-        if any(attester in committee for attester in attesters)
-    ]
-    bits = [
-        validator_index in attesters
-        for index in committee_indices
-        for validator_index in committees[index]
-    ]
-    signers = sorted(attesters)
-    signatures = [
-        get_attestation_signature(spec, state, data, privkeys[signer]) for signer in signers
-    ]
-    attestation = spec.Attestation(
-        aggregation_bits=spec.AggregationBits(data=bits),
-        data=data,
-        signature=spec.XMSSSignatures(data=b"".join(bytes(s) for s in signatures)),
-        committee_bits=spec.CommitteeBits(
-            data=[index in committee_indices for index in range(spec.MAX_COMMITTEES_PER_SLOT)]
-        ),
-    )
-    return attestation, dict(zip(signers, signatures, strict=True))
-
-
-def find_attesters_across_committees(spec, state):
-    """
-    A slot of the current epoch and two of its attesters, one in committee 0
-    and one in committee 1, where the one in committee 0 has the larger index,
-    so that the order of the aggregation bits is not the order of the indices.
-    """
-    epoch = spec.get_current_epoch(state)
-    assert spec.get_committee_count_per_slot(state, epoch) >= 2
-    start = spec.compute_start_slot_at_epoch(epoch)
-    for slot in range(max(start, state.slot), start + spec.SLOTS_PER_EPOCH - 1):
-        first = spec.get_beacon_committee(state, slot, spec.CommitteeIndex(0))
-        second = spec.get_beacon_committee(state, slot, spec.CommitteeIndex(1))
-        if max(first) > min(second):
-            return spec.Slot(slot), [max(first), min(second)]
-    raise AssertionError("no slot with committees out of index order")
-
-
-def find_attesters_within_committee(spec, state):
-    """
-    A slot of the current epoch and two members of its committee 0 whose order
-    in the committee is not the order of their indices.
-    """
-    epoch = spec.get_current_epoch(state)
-    start = spec.compute_start_slot_at_epoch(epoch)
-    for slot in range(max(start, state.slot), start + spec.SLOTS_PER_EPOCH - 1):
-        committee = spec.get_beacon_committee(state, slot, spec.CommitteeIndex(0))
-        for i in range(len(committee) - 1):
-            if committee[i] > committee[i + 1]:
-                return spec.Slot(slot), [committee[i], committee[i + 1]]
-    raise AssertionError("no committee out of index order")
-
-
-def prepare_attestation_across_committees(spec, state):
     next_slot(spec, state)
-    slot, attesters = find_attesters_across_committees(spec, state)
-    next_slots(spec, state, slot - state.slot)
-    attestation, signatures = build_attestation(spec, state, slot, attesters)
+    data = build_attestation_data(spec, state, state.slot, 0)
+    committee = spec.get_beacon_committee(state, data.slot, spec.CommitteeIndex(0))
+    assert len(committee) >= 4
     next_slot(spec, state)
-    return attestation, attesters, signatures
+    return data, list(committee)
 
 
 def remove_registration(spec, state, validator_index):
@@ -102,121 +47,231 @@ def remove_registration(spec, state, validator_index):
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
 @spec_state_test
 @always_bls
-def test_signatures_in_index_order_across_committees(spec, state):
+def test_node_operator_attests_for_committee(spec, state):
     """
-    The signatures follow the order of the attesting indices, which differs
-    from the order of the aggregation bits when a later committee has an
-    attester with a lower index, and pass to the indexed attestation as they
-    are.
+    A node operator that controls every member of the committee casts their
+    votes with one attestation, which carries one signature.
     """
-    attestation, attesters, signatures = prepare_attestation_across_committees(spec, state)
-    higher, lower = attesters
-    assert higher > lower
-    assert bytes(attestation.signature) == bytes(signatures[lower]) + bytes(signatures[higher])
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(spec, state, data, committee)
     indexed_attestation = spec.get_indexed_attestation(state, attestation)
-    assert list(indexed_attestation.attesting_indices) == [lower, higher]
-    assert bytes(indexed_attestation.signature) == (
-        bytes(signatures[lower]) + bytes(signatures[higher])
-    )
+    assert list(indexed_attestation.attesting_indices) == sorted(committee)
+    assert indexed_attestation.signature == attestation.signature
 
     yield from run_attestation_processing(spec, state, attestation)
 
+    for index in committee:
+        assert state.current_epoch_participation[index] != 0
+
 
 @with_phases([PQ])
 @spec_state_test
 @always_bls
-def test_signatures_in_index_order_within_committee(spec, state):
+def test_node_operator_attests_for_some_of_its_validators(spec, state):
     """
-    Within a committee, the signatures follow the order of the indices, not
-    the committee's order.
+    An attestation that marks only some of the validators of a node operator
+    in the committee is valid, and credits only those.
     """
-    next_slot(spec, state)
-    slot, attesters = find_attesters_within_committee(spec, state)
-    next_slots(spec, state, slot - state.slot)
-    attestation, signatures = build_attestation(spec, state, slot, attesters)
-    next_slot(spec, state)
-    first, second = attesters
-    assert first > second
-    assert bytes(attestation.signature) == bytes(signatures[second]) + bytes(signatures[first])
+    data, committee = prepare_committee(spec, state)
+    attesters = committee[1:3]
+    attestation = get_node_operator_attestation(spec, state, data, attesters)
 
     yield from run_attestation_processing(spec, state, attestation)
 
+    for index in committee:
+        assert (state.current_epoch_participation[index] != 0) == (index in attesters)
+
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
 @spec_state_test
 @always_bls
-def test_invalid_signatures_in_committee_order(spec, state):
+def test_node_operators_attest_separately(spec, state):
     """
-    Signatures concatenated in the order of the aggregation bits, rather than
-    of the attesting indices, are invalid when the orders differ.
+    Two node operators with validators in the committee each cast an
+    attestation for their own, with their own key.
     """
-    attestation, attesters, signatures = prepare_attestation_across_committees(spec, state)
-    higher, lower = attesters
-    attestation.signature = spec.XMSSSignatures(
-        data=bytes(signatures[higher]) + bytes(signatures[lower])
+    data, committee = prepare_committee(spec, state)
+    others = committee[:2]
+    set_node_operator(spec, state, others, xmss_pubkeys[OTHER_NODE_OPERATOR])
+    first = get_node_operator_attestation(spec, state, data, committee[2:])
+    second = get_node_operator_attestation(spec, state, data, others)
+    assert first.signature != second.signature
+    process_attestation(spec, state, first)
+    for index in committee:
+        assert (state.current_epoch_participation[index] != 0) == (index not in others)
+
+    yield from run_attestation_processing(spec, state, second)
+
+    for index in committee:
+        assert state.current_epoch_participation[index] != 0
+
+
+@with_phases([PQ])
+@spec_state_test
+@always_bls
+def test_invalid_attesters_of_two_node_operators(spec, state):
+    """
+    An attestation that marks validators of two node operators is invalid,
+    though one of them signed it for all the validators that it marks.
+    """
+    data, committee = prepare_committee(spec, state)
+    set_node_operator(spec, state, committee[:1], xmss_pubkeys[OTHER_NODE_OPERATOR])
+    attestation = get_node_operator_attestation(
+        spec, state, data, committee, xmss_privkey=node_operator_privkey
     )
 
     yield from run_attestation_processing(spec, state, attestation, valid=False)
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
 @spec_state_test
 @always_bls
-def test_invalid_signatures_one_byte_short(spec, state):
-    attestation, _, _ = prepare_attestation_across_committees(spec, state)
-    attestation.signature = spec.XMSSSignatures(data=bytes(attestation.signature)[:-1])
+def test_invalid_attester_of_other_node_operator_with_lowest_index(spec, state):
+    """
+    The validators that an attestation marks are checked against the node
+    operator of the one with the lowest index, whichever signed.
+    """
+    data, committee = prepare_committee(spec, state)
+    lowest = min(committee)
+    set_node_operator(spec, state, [lowest], xmss_pubkeys[OTHER_NODE_OPERATOR])
+    attestation = get_node_operator_attestation(
+        spec, state, data, committee, xmss_privkey=privkeys[OTHER_NODE_OPERATOR]
+    )
 
     yield from run_attestation_processing(spec, state, attestation, valid=False)
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
 @spec_state_test
 @always_bls
-def test_invalid_signatures_one_byte_long(spec, state):
+def test_invalid_signature_of_other_node_operator(spec, state):
     """
-    A byte after the signatures of the attesters is rejected, even though each
-    signature verifies.
+    An attestation signed by a node operator that does not control the
+    validators that it marks is invalid.
     """
-    attestation, _, _ = prepare_attestation_across_committees(spec, state)
-    attestation.signature = spec.XMSSSignatures(data=bytes(attestation.signature) + b"\x00")
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(
+        spec, state, data, committee, xmss_privkey=privkeys[OTHER_NODE_OPERATOR]
+    )
 
     yield from run_attestation_processing(spec, state, attestation, valid=False)
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
 @spec_state_test
 @always_bls
-def test_invalid_signature_of_unregistered_attester(spec, state):
+def test_invalid_signature_for_fewer_validators(spec, state):
     """
-    An attester whose registration is gone has no key, so its signature does
-    not verify, even though it was made with the key it registered.
+    The signature covers the indices of the validators that the node operator
+    attests for, so it does not count for another validator under its
+    control.
     """
-    attestation, attesters, _ = prepare_attestation_across_committees(spec, state)
-    remove_registration(spec, state, attesters[1])
-    assert spec.get_validator_xmss_pubkey(state, attesters[1]) == spec.XMSSPubkey()
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(
+        spec, state, data, committee, signed_indices=committee[1:]
+    )
 
     yield from run_attestation_processing(spec, state, attestation, valid=False)
 
 
 @with_phases([PQ])
-@with_presets([MINIMAL], reason="needs two committees per slot")
+@spec_state_test
+@always_bls
+def test_invalid_signature_for_more_validators(spec, state):
+    """
+    A signature for more validators than the attestation marks is invalid, so
+    nobody can leave out a validator that the node operator attested for.
+    """
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(
+        spec, state, data, committee[1:], signed_indices=committee
+    )
+
+    yield from run_attestation_processing(spec, state, attestation, valid=False)
+
+
+@with_phases([PQ])
+@spec_state_test
+@always_bls
+def test_invalid_signature_of_data_alone(spec, state):
+    """
+    A signature of the attestation data alone, which names no validator, is
+    invalid.
+    """
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(spec, state, data, committee, signed=False)
+    domain = spec.get_domain(state, spec.DOMAIN_BEACON_ATTESTER, data.target.epoch)
+    signing_root = spec.compute_signing_root(data, domain)
+    attestation.signature = spec.xmss_sign(
+        node_operator_privkey, XMSS_TEST_LEAF_INDEX, signing_root
+    )
+
+    yield from run_attestation_processing(spec, state, attestation, valid=False)
+
+
+@with_phases([PQ])
+@spec_state_test
+@always_bls
+def test_invalid_signature_at_leaf_zero(spec, state):
+    """
+    A signature at leaf 0, where a node operator's key signed the proofs of
+    possession of its validators' registrations, is invalid.
+    """
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(spec, state, data, committee, signed=False)
+    attestation.signature = spec.get_attestation_signature(
+        state, data, committee, node_operator_privkey, 0
+    )
+
+    yield from run_attestation_processing(spec, state, attestation, valid=False)
+
+
+@with_phases([PQ])
+@spec_state_test
+@always_bls
+def test_invalid_unregistered_attester(spec, state):
+    """
+    A validator whose registration is gone is under the control of no node
+    operator, so an attestation that marks it is invalid.
+    """
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(spec, state, data, committee)
+    remove_registration(spec, state, committee[1])
+    assert spec.get_validator_xmss_pubkey(state, committee[1]) == spec.XMSSPubkey()
+
+    yield from run_attestation_processing(spec, state, attestation, valid=False)
+
+
+@with_phases([PQ])
+@spec_state_test
+@always_bls
+def test_invalid_second_committee(spec, state):
+    """
+    A slot has a single committee, so an attestation for another committee is
+    invalid.
+    """
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(spec, state, data, committee)
+    attestation.committee_bits[0] = False
+    attestation.committee_bits[1] = True
+
+    yield from run_attestation_processing(spec, state, attestation, valid=False)
+
+
+@with_phases([PQ])
 @spec_state_test
 @always_bls
 def test_registrations_out_of_index_order(spec, state):
     """
-    Each attester's key is found by its index in the registrations, not by its
-    position in the list.
+    A validator's node operator is found by its index in the registrations, not
+    by its position in the list.
     """
     state.validator_pq_registrations = spec.ValidatorPQRegistrations(
         data=list(reversed(list(state.validator_pq_registrations)))
     )
-    attestation, _, _ = prepare_attestation_across_committees(spec, state)
+    data, committee = prepare_committee(spec, state)
+    attestation = get_node_operator_attestation(spec, state, data, committee)
 
     yield from run_attestation_processing(spec, state, attestation)

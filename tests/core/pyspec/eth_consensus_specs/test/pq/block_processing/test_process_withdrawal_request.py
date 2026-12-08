@@ -1,6 +1,6 @@
 from eth_consensus_specs.test.context import spec_state_test, with_phases
 from eth_consensus_specs.test.helpers.constants import PQ
-from eth_consensus_specs.test.helpers.keys import pubkeys, xmss_pubkeys
+from eth_consensus_specs.test.helpers.keys import node_operator_xmss_pubkey, pubkeys
 from eth_consensus_specs.test.helpers.pq.reserve import ADDRESS, move_to_reserve
 from eth_consensus_specs.test.helpers.withdrawals import (
     set_compounding_withdrawal_credential_with_balance,
@@ -44,7 +44,7 @@ def test_full_exit_request(spec, state):
     validator = state.validators[validator_index]
     assert validator.exit_epoch < spec.FAR_FUTURE_EPOCH
     # The exit keeps the registration
-    assert spec.get_validator_xmss_pubkey(state, validator_index) == xmss_pubkeys[validator_index]
+    assert spec.get_validator_xmss_pubkey(state, validator_index) == node_operator_xmss_pubkey
 
 
 @with_phases([PQ])
@@ -59,7 +59,7 @@ def test_full_exit_request_xmss_pubkey_ignored(spec, state):
     set_eth1_withdrawal_credential_with_balance(spec, state, validator_index, address=ADDRESS)
     withdrawal_request = spec.WithdrawalRequest(
         source_address=ADDRESS,
-        validator_pubkey=spec.BLSPubkey(b"\x00" * 16 + xmss_pubkeys[validator_index]),
+        validator_pubkey=spec.BLSPubkey(b"\x00" * 16 + node_operator_xmss_pubkey),
         amount=spec.FULL_EXIT_REQUEST_AMOUNT,
     )
     pre_state = state.copy()

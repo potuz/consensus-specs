@@ -8,7 +8,6 @@
 - [Types](#types)
   - [New `XMSSPubkey`](#new-xmsspubkey)
   - [New `XMSSSignature`](#new-xmsssignature)
-  - [New `XMSSSignatures`](#new-xmsssignatures)
   - [New `VRFProof`](#new-vrfproof)
   - [New `ValidatorPreregistrationRequests`](#new-validatorpreregistrationrequests)
   - [New `ValidatorPreregistrations`](#new-validatorpreregistrations)
@@ -30,7 +29,6 @@
   - [Modified containers](#modified-containers)
     - [`Attestation`](#attestation)
     - [`IndexedAttestation`](#indexedattestation)
-    - [`SingleAttestation`](#singleattestation)
     - [`BeaconBlockBody`](#beaconblockbody)
     - [`ExecutionRequests`](#executionrequests)
     - [`BeaconState`](#beaconstate)
@@ -40,6 +38,7 @@
     - [`SignedExecutionPayloadBid`](#signedexecutionpayloadbid)
     - [`SignedExecutionPayloadEnvelope`](#signedexecutionpayloadenvelope)
   - [New containers](#new-containers)
+    - [`IndexedAttestationData`](#indexedattestationdata)
     - [`ValidatorPreregistrationRequest`](#validatorpreregistrationrequest)
     - [`ValidatorPreregistration`](#validatorpreregistration)
     - [`VoluntaryExitRequest`](#voluntaryexitrequest)
@@ -62,6 +61,8 @@
     - [New `is_refill_candidate`](#new-is_refill_candidate)
   - [Beacon state accessors](#beacon-state-accessors)
     - [New `get_validator_xmss_pubkey`](#new-get_validator_xmss_pubkey)
+    - [New `get_node_operator_validator_indices`](#new-get_node_operator_validator_indices)
+    - [Modified `get_committee_count_per_slot`](#modified-get_committee_count_per_slot)
     - [New `get_validator_vrf_root`](#new-get_validator_vrf_root)
     - [New `get_builder_xmss_pubkey`](#new-get_builder_xmss_pubkey)
     - [New `get_reserve_validator_indices`](#new-get_reserve_validator_indices)
@@ -134,18 +135,29 @@ secret for that slot. Its RANDAO reveal is the secret for the slot with the
 leaf's Merkle branch, a `VRFProof`, which the proposer committed to before the
 upgrade. The branch holds only commitments, so it reveals no other secret.
 
-**Exits.** A validator signs its voluntary exit with its XMSS key, and the
-system contract verifies the signature, so the voluntary exit request it emits
-as an execution layer request carries none. Anyone can submit a signed exit. The
-block body no longer has `voluntary_exits`, since their BLS signatures could be
-forged.
+**Node operators.** A node operator is the holder of an XMSS key, and its public
+key identifies it. Several validators can register the same XMSS public key in
+Heze, and the validators that registered it are under the control of its node
+operator, which signs for each of them. A validator's node operator never
+changes. A validator that enters by deposit after the upgrade is the only
+validator of its node operator.
 
-**Attestations.** XMSS has no aggregation. An attestation instead carries the
-XMSS signatures of its attesters concatenated, in the order of their validator
-indices, as in an indexed attestation. A block carries at most
-`MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation signatures, counting those of
-its attester slashings. There are no aggregators: the proposer builds the
-attestations of its block from the single attestations it receives.
+**Exits.** A validator's voluntary exit is signed with its XMSS key, and the
+system contract verifies the signature, so the voluntary exit request it emits
+as an execution layer request carries none. The request names the validator by
+its index, since the key is that of every validator of its node operator. Anyone
+can submit a signed exit. The block body no longer has `voluntary_exits`, since
+their BLS signatures could be forged.
+
+**Attestations.** XMSS has no aggregation. A slot has a single committee, and a
+node operator casts the votes of all the validators under its control in it with
+one attestation, which carries one signature. The signature covers the indices
+of those validators along with their vote, so it counts for no other validator.
+An attestation is valid only if every validator it marks is in the committee and
+under the control of the node operator that signed it. A block carries at most
+`MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation signatures, one for each of
+its attestations and two for each of its attester slashings. There are no
+aggregators: the proposer includes the attestations that it receives.
 
 **Active set.** The active set is capped at `MAX_ACTIVE_VALIDATORS`, which
 bounds the signatures a slot needs. At the upgrade, the registered validators
@@ -231,19 +243,6 @@ class XMSSSignature(ByteVector):
     """
 
     LENGTH = XMSS_SIGNATURE_SIZE
-```
-
-### New `XMSSSignatures`
-
-*[New in PQ]*
-
-```python
-class XMSSSignatures(ByteList):
-    """
-    The XMSS signatures of the participants of an attestation, concatenated.
-    """
-
-    LIMIT = MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT * XMSS_SIGNATURE_SIZE
 ```
 
 ### New `VRFProof`
@@ -370,12 +369,13 @@ set, so no BLS public key starts with `XMSS_DEPOSIT_PREFIX`.
 | -------------------------------------- | ------------------------- |
 | `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` | `Uint64(2**10)` (= 1,024) |
 
-*Note*: `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` is two slots of a full active
-set, `2 * MAX_ACTIVE_VALIDATORS // SLOTS_PER_EPOCH` on mainnet, so a block after
-a missed slot carries both slots' attestations. It bounds the attestation
-signatures of a block, those of attester slashings included, to about 2.35 MiB,
-however votes split across heads. `MAX_ATTESTATIONS_ELECTRA` attestations leave
-room for several distinct votes per slot in such a block.
+*Note*: `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` is two slots of a full active set
+whose node operators each control one validator,
+`2 * MAX_ACTIVE_VALIDATORS // SLOTS_PER_EPOCH` on mainnet, so a block after a
+missed slot carries both slots' attestations. It bounds the attestation
+signatures of a block, those of attester slashings included, to about 2.35 MiB.
+An attestation carries one signature, so it also bounds the attestations of a
+block, which `MAX_ATTESTATIONS_ELECTRA` no longer does.
 
 ### Execution
 
@@ -424,10 +424,12 @@ with 10. Being active adds the rest, proposer rewards and execution layer fees.
 
 *[Modified in PQ]*
 
-*Note*: `signature` holds one XMSS signature for each attester, in the order of
-their validator indices, so that `get_indexed_attestation` passes it on to the
-`IndexedAttestation` unchanged. Bytes beyond the signatures of the attesters
-fail the length check of `is_valid_indexed_attestation`.
+*Note*: An attestation is cast by one node operator. `aggregation_bits` marks
+the validators under its control in the committee of the slot that it attests
+for, and `signature` is its signature of the `IndexedAttestationData` that holds
+their indices, so that `get_indexed_attestation` passes it on to the
+`IndexedAttestation` unchanged. A slot has a single committee, so only the first
+bit of `committee_bits` is set.
 
 ```python
 class Attestation(ProgressiveContainer):
@@ -436,7 +438,7 @@ class Attestation(ProgressiveContainer):
     aggregation_bits: AggregationBits
     data: AttestationData
     # [Modified in PQ]
-    signature: XMSSSignatures
+    signature: XMSSSignature
     committee_bits: CommitteeBits
 ```
 
@@ -444,27 +446,15 @@ class Attestation(ProgressiveContainer):
 
 *[Modified in PQ]*
 
-*Note*: `signature` holds one XMSS signature for each of `attesting_indices`, in
-the same order.
+*Note*: `signature` is the signature of the node operator that controls the
+validators at `attesting_indices`, over the `IndexedAttestationData` that holds
+`attesting_indices` and `data`.
 
 ```python
 class IndexedAttestation(ProgressiveContainer):
     ACTIVE_FIELDS = active_fields(width=3)
 
     attesting_indices: AttestingIndices
-    data: AttestationData
-    # [Modified in PQ]
-    signature: XMSSSignatures
-```
-
-#### `SingleAttestation`
-
-*[Modified in PQ]*
-
-```python
-class SingleAttestation(Container):
-    committee_index: CommitteeIndex
-    attester_index: ValidatorIndex
     data: AttestationData
     # [Modified in PQ]
     signature: XMSSSignature
@@ -638,6 +628,23 @@ class SignedExecutionPayloadEnvelope(Container):
 
 ### New containers
 
+#### `IndexedAttestationData`
+
+*[New in PQ]*
+
+*Note*: A node operator signs the indices of the validators that it attests for
+along with their vote. Its key is that of every validator under its control, so
+a signature of the vote alone would count for any of them: the votes that it
+casts at two slots of an epoch for different validators would be evidence of a
+double vote by each of them. The indices make the signature evidence of the vote
+of the validators that it names only, whatever the committees were.
+
+```python
+class IndexedAttestationData(Container):
+    attesting_indices: AttestingIndices
+    data: AttestationData
+```
+
 #### `ValidatorPreregistrationRequest`
 
 *[New in PQ:EIP8205]*
@@ -672,12 +679,16 @@ class ValidatorPreregistration(Container):
 
 *[New in PQ]*
 
-*Note*: Before it emits a request, the system contract verifies that the exit is
-signed by `pubkey`. The request therefore carries no signature.
+*Note*: Before it emits a request, the system contract verifies that the exit of
+the validator at `validator_index` is signed by `pubkey`, at a leaf that
+`xmss_verify` accepts. The request therefore carries no signature. It names the
+validator, since a node operator's public key is that of every validator under
+its control.
 
 ```python
 class VoluntaryExitRequest(Container):
     pubkey: XMSSPubkey
+    validator_index: ValidatorIndex
 ```
 
 ## Helpers
@@ -704,12 +715,19 @@ def xmss_sign(privkey: Bytes32, leaf_index: Uint64, message: Bytes32) -> XMSSSig
 
 *[New in PQ]*
 
+*Note*: The proof of possession of an EIP-8483 registration is a signature at
+leaf 0. A node operator's key signed one for each validator under its control,
+all at leaf 0, and a leaf that signed several messages lets others forge
+signatures at it. No signature at leaf 0 is accepted.
+
 ```python
 def xmss_verify(pubkey: XMSSPubkey, message: Bytes32, signature: XMSSSignature) -> bool:
     """
     Return ``True`` only if ``signature`` is a signature of ``message`` by
-    ``pubkey`` at the leaf that ``signature`` carries.
+    ``pubkey`` at the leaf that ``signature`` carries, other than leaf 0.
     """
+    if xmss.LeafIndex(signature) == 0:
+        return False
     return xmss.Verify(pubkey, message, signature)
 ```
 
@@ -874,7 +892,9 @@ def is_valid_indexed_attestation(
     state: BeaconState, indexed_attestation: IndexedAttestation
 ) -> bool:
     """
-    Check if ``indexed_attestation`` is not empty, has sorted and unique indices and has a valid signature for each index.
+    Check if ``indexed_attestation`` is not empty, has sorted and unique indices
+    of validators under the control of one node operator, and has a valid
+    signature of that node operator.
     """
     # Verify indices are sorted and unique
     indices = indexed_attestation.attesting_indices
@@ -884,19 +904,21 @@ def is_valid_indexed_attestation(
         or list(indices) != sorted(set(indices))
     ):
         return False
-    # [Modified in PQ]
-    # Verify one signature for each index
-    if len(indexed_attestation.signature) != len(indices) * XMSS_SIGNATURE_SIZE:
-        return False
-    domain = get_domain(state, DOMAIN_BEACON_ATTESTER, indexed_attestation.data.target.epoch)
-    signing_root = compute_signing_root(indexed_attestation.data, domain)
-    for i, index in enumerate(indices):
-        signature = XMSSSignature(
-            indexed_attestation.signature[i * XMSS_SIGNATURE_SIZE : (i + 1) * XMSS_SIGNATURE_SIZE]
-        )
-        if not xmss_verify(get_validator_xmss_pubkey(state, index), signing_root, signature):
+    # [New in PQ]
+    # Verify the indices are under the control of one node operator
+    pubkey = get_validator_xmss_pubkey(state, indices[0])
+    node_operator_indices = get_node_operator_validator_indices(state, pubkey)
+    for index in indices:
+        if index not in node_operator_indices:
             return False
-    return True
+    # [Modified in PQ]
+    # Verify the signature of the node operator, which covers the indices
+    domain = get_domain(state, DOMAIN_BEACON_ATTESTER, indexed_attestation.data.target.epoch)
+    indexed_attestation_data = IndexedAttestationData(
+        attesting_indices=indices, data=indexed_attestation.data
+    )
+    signing_root = compute_signing_root(indexed_attestation_data, domain)
+    return xmss_verify(pubkey, signing_root, indexed_attestation.signature)
 ```
 
 #### New `is_reserve_validator`
@@ -1004,7 +1026,8 @@ def is_refill_candidate(state: BeaconState, validator: Validator) -> bool:
 *[New in PQ]*
 
 *Note*: A validator that did not register has no XMSS public key. It gets the
-zero key, which no signature verifies against.
+zero key, which no signature verifies against. The key that a validator
+registered is the public key of its node operator.
 
 ```python
 def get_validator_xmss_pubkey(state: BeaconState, index: ValidatorIndex) -> XMSSPubkey:
@@ -1015,6 +1038,51 @@ def get_validator_xmss_pubkey(state: BeaconState, index: ValidatorIndex) -> XMSS
         if registration.validator_index == index:
             return XMSSPubkey(registration.pq_data[:32])
     return XMSSPubkey()
+```
+
+#### New `get_node_operator_validator_indices`
+
+*[New in PQ]*
+
+*Note*: A registration is never removed and its public key never changes, so a
+validator stays under the control of its node operator after it exits, and
+evidence of a slashable vote that its node operator signed for it stays valid.
+
+```python
+def get_node_operator_validator_indices(
+    state: BeaconState, pubkey: XMSSPubkey
+) -> Sequence[ValidatorIndex]:
+    """
+    Return the indices of the validators under the control of the node operator
+    with public key ``pubkey``, those that registered it.
+    """
+    return [
+        registration.validator_index
+        for registration in state.validator_pq_registrations
+        if XMSSPubkey(registration.pq_data[:32]) == pubkey
+    ]
+```
+
+#### Modified `get_committee_count_per_slot`
+
+*[Modified in PQ]*
+
+*Note*: A slot has a single committee, so that a node operator casts the votes
+of all the validators under its control at a slot with one attestation. The
+active set is capped at `MAX_ACTIVE_VALIDATORS`, so from the upgrade epoch on a
+committee has about `MAX_ACTIVE_VALIDATORS // SLOTS_PER_EPOCH` members at most,
+512 on mainnet.
+
+```python
+def get_committee_count_per_slot(
+    state: BeaconState,  # noqa: ARG001
+    epoch: Epoch,  # noqa: ARG001
+) -> Uint64:
+    """
+    Return the number of committees in each slot for the given ``epoch``.
+    """
+    # [Modified in PQ]
+    return Uint64(1)
 ```
 
 #### New `get_validator_vrf_root`
@@ -1125,17 +1193,10 @@ def get_smallest_active_validator_index(state: BeaconState) -> ValidatorIndex | 
 ```python
 def get_attestation_signature_count(body: BeaconBlockBody) -> Uint64:
     """
-    Return the number of attestation signatures that ``body`` carries, in its
-    attestations and its attester slashings.
+    Return the number of attestation signatures that ``body`` carries, one for
+    each of its attestations and two for each of its attester slashings.
     """
-    return Uint64(
-        sum(get_set_bit_count(attestation.aggregation_bits) for attestation in body.attestations)
-        + sum(
-            len(attester_slashing.attestation_1.attesting_indices)
-            + len(attester_slashing.attestation_2.attesting_indices)
-            for attester_slashing in body.attester_slashings
-        )
-    )
+    return Uint64(len(body.attestations) + 2 * len(body.attester_slashings))
 ```
 
 #### Modified `get_base_reward_per_increment`
@@ -1952,7 +2013,8 @@ def process_operations(state: BeaconState, body: BeaconBlockBody, parent_slot: S
 
     assert len(body.proposer_slashings) <= MAX_PROPOSER_SLASHINGS
     assert len(body.attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA
-    assert len(body.attestations) <= MAX_ATTESTATIONS_ELECTRA
+    # [Modified in PQ]
+    # Removed the attestation limit
     # [New in PQ]
     assert get_attestation_signature_count(body) <= MAX_ATTESTATION_SIGNATURES_PER_BLOCK
     # [Modified in PQ]
@@ -2165,24 +2227,20 @@ def process_validator_preregistration_request(
 
 *[New in PQ]*
 
-*Note*: The request names the validator by the XMSS public key it registered, so
-a validator in the reserve that did not register cannot use it; its withdrawal
-address can still ask for a full exit.
+*Note*: The request is signed with the XMSS public key that the validator
+registered, so a validator in the reserve that did not register cannot use it;
+its withdrawal address can still ask for a full exit.
 
 ```python
 def process_voluntary_exit_request(state: BeaconState, request: VoluntaryExitRequest) -> None:
     """
-    Initiate the exit of the validator that registered ``request.pubkey`` if
-    it can exit.
+    Initiate the exit of the validator at ``request.validator_index`` if it is
+    under the control of the node operator with public key ``request.pubkey``
+    and it can exit.
     """
-    validator_indices = [
-        registration.validator_index
-        for registration in state.validator_pq_registrations
-        if XMSSPubkey(registration.pq_data[:32]) == request.pubkey
-    ]
-    if len(validator_indices) == 0:
+    index = request.validator_index
+    if index not in get_node_operator_validator_indices(state, request.pubkey):
         return
-    index = validator_indices[0]
     validator = state.validators[index]
 
     # A validator in the reserve exits at the next epoch

@@ -157,6 +157,13 @@ def get_valid_attestation(
 
 
 def sign_aggregate_attestation(spec, state, attestation_data, participants: list[int]):
+    if is_post_pq(spec):
+        # From PQ onwards the node operator of the participants signs once, for
+        # all of them
+        participants = sorted(participants)
+        return get_attestation_signature(
+            spec, state, attestation_data, privkeys[participants[0]], participants
+        )
     signatures = []
     for validator_index in participants:
         privkey = privkeys[validator_index]
@@ -168,20 +175,7 @@ def sign_aggregate_attestation(spec, state, attestation_data, participants: list
                 privkey,
             )
         )
-    if is_post_pq(spec):
-        return spec.XMSSSignatures(data=b"".join(bytes(signature) for signature in signatures))
     return bls.Aggregate(signatures)
-
-
-def get_unsigned_attestation_signature(spec, participant_count):
-    """
-    The signature of an unsigned attestation with ``participant_count``
-    participants: before PQ the zero signature, and from PQ onwards a zero
-    signature for each participant.
-    """
-    if is_post_pq(spec):
-        return spec.XMSSSignatures(data=b"\x00" * spec.XMSS_SIGNATURE_SIZE * participant_count)
-    return spec.BLSSignature()
 
 
 def sign_indexed_attestation(spec, state, indexed_attestation):
@@ -191,15 +185,26 @@ def sign_indexed_attestation(spec, state, indexed_attestation):
 
 
 def sign_attestation(spec, state, attestation):
-    # From PQ onwards, the signatures are concatenated in the order of the indices
     participants = sorted(spec.get_attesting_indices(state, attestation))
 
     attestation.signature = sign_aggregate_attestation(spec, state, attestation.data, participants)
 
 
-def get_attestation_signature(spec, state, attestation_data, privkey):
+def get_attestation_signature(spec, state, attestation_data, privkey, attesting_indices=None):
+    """
+    The signature of ``attestation_data`` by ``privkey``. From PQ onwards it is
+    the signature of the node operator of ``attesting_indices``, which covers
+    them.
+    """
     domain = spec.get_domain(state, spec.DOMAIN_BEACON_ATTESTER, attestation_data.target.epoch)
-    signing_root = spec.compute_signing_root(attestation_data, domain)
+    if is_post_pq(spec):
+        message = spec.IndexedAttestationData(
+            attesting_indices=spec.AttestingIndices(data=sorted(attesting_indices)),
+            data=attestation_data,
+        )
+    else:
+        message = attestation_data
+    signing_root = spec.compute_signing_root(message, domain)
     return sign(spec, privkey, signing_root)
 
 
@@ -208,12 +213,24 @@ def to_single_attestation(spec, state, attestation, attester_index=None):
     Convert an Electra-style ``Attestation`` (with ``committee_bits``) into a
     ``SingleAttestation`` signed by a single committee member. By default the
     first member of the encoded committee is used.
+
+    From PQ onwards the attestation subnets carry the ``Attestation`` of a node
+    operator, so the attestation is signed by the node operator of its
+    attesters, or of ``attester_index`` alone if given.
     """
     assert is_post_electra(spec)
     committee_indices = spec.get_committee_indices(attestation.committee_bits)
     assert len(committee_indices) == 1
     committee_index = committee_indices[0]
     committee = spec.get_beacon_committee(state, attestation.data.slot, committee_index)
+    if is_post_pq(spec):
+        attestation = attestation.copy()
+        if attester_index is not None:
+            attestation.aggregation_bits = spec.AggregationBits(
+                data=[index == attester_index for index in committee]
+            )
+        sign_attestation(spec, state, attestation)
+        return attestation
     if attester_index is None:
         attester_index = committee[0]
     signature = get_attestation_signature(spec, state, attestation.data, privkeys[attester_index])
@@ -223,6 +240,18 @@ def to_single_attestation(spec, state, attestation, attester_index=None):
         data=attestation.data,
         signature=signature,
     )
+
+
+def get_gossip_attestation_committee_index(spec, attestation):
+    """
+    The index of the committee of the attestation ``attestation`` of an
+    attestation subnet.
+    """
+    if is_post_pq(spec):
+        return spec.get_committee_indices(attestation.committee_bits)[0]
+    if is_post_electra(spec):
+        return attestation.committee_index
+    return attestation.data.index
 
 
 def compute_max_inclusion_slot(spec, attestation):
@@ -278,8 +307,6 @@ def fill_aggregate_attestation(
 
     if signed and len(participants) > 0:
         sign_attestation(spec, state, attestation)
-    else:
-        attestation.signature = get_unsigned_attestation_signature(spec, len(participants))
 
 
 def add_attestations_to_state(spec, state, attestations, slot):
@@ -351,30 +378,13 @@ def get_valid_attestation_at_slot(
 def compute_on_chain_aggregate(spec, state, attestations):
     """
     Merge single-committee ``attestations`` with the same data into one on-chain
-    attestation. From PQ onwards there are no network aggregates, so the
-    signatures are concatenated in the order of the attesting indices.
+    attestation. From PQ onwards a slot has a single committee and there are no
+    aggregates, so the attestation of the committee is the on-chain one.
     """
     if not is_post_pq(spec):
         return spec.compute_on_chain_aggregate(attestations)
-    attestations = sorted(
-        attestations, key=lambda a: spec.get_committee_indices(a.committee_bits)[0]
-    )
-    aggregation_bits = []
-    signatures = {}
-    committee_bits = spec.CommitteeBits()
-    for attestation in attestations:
-        aggregation_bits.extend(attestation.aggregation_bits)
-        indices = sorted(spec.get_attesting_indices(state, attestation))
-        size = spec.XMSS_SIGNATURE_SIZE
-        for i, index in enumerate(indices):
-            signatures[index] = bytes(attestation.signature)[i * size : (i + 1) * size]
-        committee_bits[spec.get_committee_indices(attestation.committee_bits)[0]] = True
-    return spec.Attestation(
-        aggregation_bits=spec.AggregationBits(data=aggregation_bits),
-        data=attestations[0].data,
-        signature=spec.XMSSSignatures(data=b"".join(signatures[i] for i in sorted(signatures))),
-        committee_bits=committee_bits,
-    )
+    assert len(attestations) == 1
+    return attestations[0]
 
 
 def next_slots_with_attestations(
@@ -553,6 +563,9 @@ def cached_prepare_state_with_attestations(spec, state):
 
 
 def get_max_attestations(spec):
+    if is_post_pq(spec):
+        # An attestation carries one signature
+        return spec.MAX_ATTESTATION_SIGNATURES_PER_BLOCK
     if is_post_electra(spec):
         return spec.MAX_ATTESTATIONS_ELECTRA
     else:

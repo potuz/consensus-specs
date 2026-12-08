@@ -1,13 +1,14 @@
 from eth_consensus_specs.test.context import (
     spec_state_test,
+    with_all_phases_from_except,
     with_all_phases_from_to,
-    with_electra_and_later,
 )
 from eth_consensus_specs.test.helpers.attestations import (
+    get_gossip_attestation_committee_index,
     get_valid_attestation,
     to_single_attestation,
 )
-from eth_consensus_specs.test.helpers.constants import ELECTRA, GLOAS
+from eth_consensus_specs.test.helpers.constants import ELECTRA, GLOAS, PQ
 from eth_consensus_specs.test.helpers.fork_choice import (
     get_genesis_forkchoice_store_and_block,
 )
@@ -23,8 +24,9 @@ from eth_consensus_specs.test.helpers.state import next_slot
 
 def get_correct_subnet(spec, state, attestation):
     committees_per_slot = spec.get_committee_count_per_slot(state, attestation.data.target.epoch)
+    committee_index = get_gossip_attestation_committee_index(spec, attestation)
     return spec.compute_subnet_for_attestation(
-        committees_per_slot, attestation.data.slot, attestation.committee_index
+        committees_per_slot, attestation.data.slot, committee_index
     )
 
 
@@ -93,7 +95,7 @@ def test_gossip_beacon_attestation__reject_nonzero_data_index(spec, state):
     )
 
 
-@with_electra_and_later
+@with_all_phases_from_except(ELECTRA, [PQ])
 @spec_state_test
 def test_gossip_beacon_attestation__reject_attester_not_in_committee(spec, state):
     """

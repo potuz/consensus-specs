@@ -1,6 +1,7 @@
 from eth_consensus_specs.test.context import (
     always_bls,
     spec_state_test,
+    with_all_phases_from_except,
     with_electra_and_later,
     with_presets,
 )
@@ -12,7 +13,7 @@ from eth_consensus_specs.test.helpers.attestations import (
     run_attestation_processing,
     sign_attestation,
 )
-from eth_consensus_specs.test.helpers.constants import MINIMAL
+from eth_consensus_specs.test.helpers.constants import ELECTRA, MINIMAL, PQ
 from eth_consensus_specs.test.helpers.state import (
     next_slots,
 )
@@ -136,7 +137,7 @@ def test_multiple_committees(spec, state):
     yield from run_attestation_processing(spec, state, attestation)
 
 
-@with_electra_and_later
+@with_all_phases_from_except(ELECTRA, [PQ])
 @spec_state_test
 @with_presets([MINIMAL], "need multiple committees per slot")
 @always_bls

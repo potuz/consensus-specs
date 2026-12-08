@@ -389,14 +389,32 @@ def test_get_attestation_signature_phase0(spec, state):
     attestation = get_valid_attestation(spec, state, signed=False)
     domain = spec.get_domain(state, spec.DOMAIN_BEACON_ATTESTER, attestation.data.target.epoch)
 
+    get_signature_fn = spec.get_attestation_signature
+    signing_ssz_object = None
+    if is_post_pq(spec):
+        # From PQ onwards, a node operator signs the indices of the validators
+        # that it attests for along with their vote
+        attesting_indices = sorted(spec.get_attesting_indices(state, attestation))
+
+        def get_signature_fn(state, data, privkey, leaf_index):
+            return spec.get_attestation_signature(
+                state, data, attesting_indices[::-1], privkey, leaf_index
+            )
+
+        signing_ssz_object = spec.IndexedAttestationData(
+            attesting_indices=spec.AttestingIndices(data=attesting_indices),
+            data=attestation.data,
+        )
+
     run_get_signature_test(
         spec=spec,
         state=state,
         obj=attestation.data,
         domain=domain,
-        get_signature_fn=spec.get_attestation_signature,
+        get_signature_fn=get_signature_fn,
         privkey=privkey,
         pubkey=pubkey,
+        signing_ssz_object=signing_ssz_object,
     )
 
 

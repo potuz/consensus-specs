@@ -28,6 +28,7 @@ from eth_consensus_specs.test.helpers.gloas.state import (
 from eth_consensus_specs.test.helpers.keys import (
     builder_pubkeys,
     get_vrf_root,
+    node_operator_xmss_pubkey,
     pubkeys,
     xmss_builder_pubkeys,
     xmss_pubkeys,
@@ -236,12 +237,12 @@ def create_genesis_state(spec, validator_balances, activation_threshold, builder
         state.ptc_window = initialize_ptc_window(spec, state)
 
     if is_post_pq(spec):
-        # Register the XMSS public key and VRF root of every validator and the
-        # XMSS public key of every builder
+        # Register the XMSS public key of the node operator and the VRF root of
+        # every validator, and the XMSS public key of every builder
         state.validator_pq_registrations = spec.ValidatorPQRegistrations(
             data=[
                 spec.ValidatorPQRegistration(
-                    validator_index=i, pq_data=xmss_pubkeys[i] + get_vrf_root(i)
+                    validator_index=i, pq_data=node_operator_xmss_pubkey + get_vrf_root(i)
                 )
                 # Validators beyond the pre-generated XMSS keys do not register
                 for i in range(min(len(validator_balances), len(xmss_pubkeys)))

@@ -3,6 +3,7 @@ from eth_consensus_specs.test.context import (
     with_deneb_and_later,
 )
 from eth_consensus_specs.test.helpers.attestations import (
+    get_gossip_attestation_committee_index,
     get_valid_attestation,
     to_single_attestation,
 )
@@ -22,9 +23,7 @@ from eth_consensus_specs.test.helpers.state import transition_to
 
 def get_correct_subnet_for_attestation(spec, state, attestation):
     committees_per_slot = spec.get_committee_count_per_slot(state, attestation.data.target.epoch)
-    committee_index = (
-        attestation.committee_index if is_post_electra(spec) else attestation.data.index
-    )
+    committee_index = get_gossip_attestation_committee_index(spec, attestation)
     return spec.compute_subnet_for_attestation(
         committees_per_slot, attestation.data.slot, committee_index
     )

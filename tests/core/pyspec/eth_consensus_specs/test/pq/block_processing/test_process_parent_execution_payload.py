@@ -7,7 +7,7 @@ from eth_consensus_specs.test.context import (
 from eth_consensus_specs.test.helpers.block import build_empty_block_for_next_slot
 from eth_consensus_specs.test.helpers.constants import PQ
 from eth_consensus_specs.test.helpers.deposits import prepare_deposit_request
-from eth_consensus_specs.test.helpers.keys import xmss_pubkeys
+from eth_consensus_specs.test.helpers.keys import node_operator_xmss_pubkey, xmss_pubkeys
 from eth_consensus_specs.test.helpers.withdrawals import set_parent_block_full
 
 ADDRESS = b"\x22" * 20
@@ -116,7 +116,7 @@ def test_parent_payload_validator_pq_registration_ignored(spec, state):
     yield from run_parent_execution_payload_processing(spec, state, requests)
 
     assert list(state.validator_pq_registrations) == pre_registrations
-    assert spec.get_validator_xmss_pubkey(state, validator_index) == xmss_pubkeys[validator_index]
+    assert spec.get_validator_xmss_pubkey(state, validator_index) == node_operator_xmss_pubkey
 
 
 @with_phases([PQ])
@@ -168,7 +168,11 @@ def test_parent_payload_voluntary_exit_request(spec, state):
     validator_index = 0
     requests = spec.ExecutionRequests(
         voluntary_exits=spec.VoluntaryExitRequests(
-            data=[spec.VoluntaryExitRequest(pubkey=xmss_pubkeys[validator_index])]
+            data=[
+                spec.VoluntaryExitRequest(
+                    pubkey=node_operator_xmss_pubkey, validator_index=validator_index
+                )
+            ]
         ),
     )
 
@@ -306,7 +310,7 @@ def test_invalid_pre_fork_parent_voluntary_exit_request(spec, state):
     """
     requests = spec.ExecutionRequests(
         voluntary_exits=spec.VoluntaryExitRequests(
-            data=[spec.VoluntaryExitRequest(pubkey=xmss_pubkeys[0])]
+            data=[spec.VoluntaryExitRequest(pubkey=node_operator_xmss_pubkey, validator_index=0)]
         ),
     )
 

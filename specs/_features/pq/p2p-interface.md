@@ -10,6 +10,7 @@
 - [Containers](#containers)
   - [Modified `SignedProposerPreferences`](#modified-signedproposerpreferences)
 - [Helpers](#helpers)
+  - [Modified `Seen`](#modified-seen)
   - [Modified `compute_fork_version`](#modified-compute_fork_version)
   - [Modified `verify_block_body_operation_limits`](#modified-verify_block_body_operation_limits)
   - [Modified `verify_execution_requests_limits`](#modified-verify_execution_requests_limits)
@@ -37,10 +38,11 @@ specifications of previous upgrades, and assumes them as pre-requisite.
 Every topic whose message carries a validator or builder signature carries an
 XMSS signature, verified against the signer's registered XMSS public key.
 Aggregation is removed: the `beacon_aggregate_and_proof` topic is no longer
-used, and a proposer builds the attestations of its block from the
-`SingleAttestation` messages of the attestation subnets. Sync committees are
-removed, and with them the sync committee topics and the light client protocol.
-The `bls_to_execution_change` and `voluntary_exit` topics are no longer used.
+used. A node operator broadcasts one `Attestation` for the validators under its
+control in the committee of a slot, and a proposer includes in its block the
+`Attestation` messages of the attestation subnets. Sync committees are removed,
+and with them the sync committee topics and the light client protocol. The
+`bls_to_execution_change` and `voluntary_exit` topics are no longer used.
 
 ## Presets
 
@@ -56,9 +58,9 @@ which were sized for BLS signatures.
 | ------------------------------------------ | ----------------------------- |
 | `MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ` | `Uint64(199240)` (= ~195 KiB) |
 
-*Note*: An `AttesterSlashing` carries one XMSS signature for each attesting
-index, so it has no type-specific bound smaller than `MAX_PAYLOAD_SIZE`, which
-bounds the `attester_slashing` topic.
+*Note*: An `AttesterSlashing` carries two XMSS signatures, which the Gloas bound
+was not sized for, so it has no type-specific bound smaller than
+`MAX_PAYLOAD_SIZE`, which bounds the `attester_slashing` topic.
 
 ## Containers
 
@@ -74,6 +76,35 @@ class SignedProposerPreferences(Container):
 ```
 
 ## Helpers
+
+### Modified `Seen`
+
+*[Modified in PQ]*
+
+```python
+@dataclass
+class Seen:
+    proposer_slots: set[tuple[Slot, ValidatorIndex]]
+    aggregator_epochs: set[tuple[Epoch, ValidatorIndex]]
+    aggregate_data_roots: dict[tuple[Root, CommitteeIndex], set[tuple[bool, ...]]]
+    voluntary_exit_indices: set[ValidatorIndex]
+    proposer_slashing_indices: set[ValidatorIndex]
+    attester_slashing_indices: set[ValidatorIndex]
+    attestation_validator_epochs: set[tuple[Epoch, ValidatorIndex]]
+    sync_contribution_aggregator_slots: set[tuple[Slot, ValidatorIndex, Uint64]]
+    sync_contribution_data: dict[tuple[Slot, Root, Uint64], set[tuple[bool, ...]]]
+    sync_message_validator_slots: set[tuple[Slot, ValidatorIndex, Uint64]]
+    bls_to_execution_change_indices: set[ValidatorIndex]
+    data_column_sidecar_tuples: set[tuple[Root, ColumnIndex]]
+    execution_payloads: dict[Hash32, ExecutionPayload]
+    execution_payload_envelopes: set[tuple[Root, BuilderIndex]]
+    payload_attestation_validators: set[tuple[Slot, ValidatorIndex]]
+    execution_payload_bid_counts: Counter[tuple[Slot, Hash32, Root, BuilderIndex]]
+    best_execution_payload_bid: dict[tuple[Slot, Hash32, Root], Gwei]
+    proposer_preferences: dict[tuple[Slot, Root], ProposerPreferences]
+    # [New in PQ]
+    attestation_node_operator_slots: set[tuple[Slot, XMSSPubkey]]
+```
 
 ### Modified `compute_fork_version`
 
@@ -126,9 +157,8 @@ def verify_block_body_operation_limits(body: BeaconBlockBody) -> None:
     if len(body.attester_slashings) > MAX_ATTESTER_SLASHINGS_ELECTRA:
         raise GossipReject("too many attester slashings")
 
-    # [REJECT] The attestation count is within the limit
-    if len(body.attestations) > MAX_ATTESTATIONS_ELECTRA:
-        raise GossipReject("too many attestations")
+    # [Modified in PQ]
+    # Removed the attestation limit
 
     # [Modified in PQ]
     # Removed the voluntary exit limit
@@ -544,8 +574,12 @@ def validate_proposer_preferences_gossip(
 
 *[Modified in PQ]*
 
+The topic carries the `Attestation` of a node operator, in place of a
+`SingleAttestation`. A node operator broadcasts at most one for a slot, which
+marks every validator under its control in the committee of the slot.
+
 There are no aggregators, so the proposer of the next slot needs the
-`SingleAttestation` of every attester. Every node with attached validators
+`Attestation` of every node operator. Every node with attached validators
 subscribes to all `ATTESTATION_SUBNET_COUNT` attestation subnets and sets every
 bit of `attnets`.
 
@@ -553,25 +587,20 @@ bit of `attnets`.
 def validate_beacon_attestation_gossip(
     seen: Seen,
     store: Store,
-    attestation: SingleAttestation,
+    # [Modified in PQ]
+    attestation: Attestation,
     current_time_ms: Uint64,
     subnet_id: SubnetID,
     # [New in Gloas:EIP7732]
     block_payload_statuses: dict[Root, PayloadValidationStatus],
 ) -> None:
     """
-    Validate a SingleAttestation for gossip propagation on a subnet.
+    Validate the Attestation of a node operator for gossip propagation on a
+    subnet.
     Raises GossipIgnore or GossipReject on validation failure.
     """
     data = attestation.data
-    committee_index = attestation.committee_index
-    attester_index = attestation.attester_index
     target_epoch = data.target.epoch
-
-    # [IGNORE] No other valid attestation seen for this target epoch and validator
-    attestation_epoch_key = (target_epoch, attester_index)
-    if attestation_epoch_key in seen.attestation_validator_epochs:
-        raise GossipIgnore("already seen attestation for this epoch and validator")
 
     # [New in Gloas:EIP7732]
     # [REJECT] The attestation's data index is 0 or 1
@@ -590,12 +619,14 @@ def validate_beacon_attestation_gossip(
 
     state = store.block_states[get_head(store).root]
 
-    # [REJECT] The committee index is within the expected range
-    committees_per_slot = get_committee_count_per_slot(state, target_epoch)
-    if committee_index >= committees_per_slot:
-        raise GossipReject("committee index out of range")
+    # [Modified in PQ]
+    # [REJECT] The attestation is for the single committee of its slot
+    committee_index = CommitteeIndex(0)
+    if get_committee_indices(attestation.committee_bits) != [committee_index]:
+        raise GossipReject("attestation is not for the single committee of its slot")
 
     # [REJECT] The attestation is for the correct subnet
+    committees_per_slot = get_committee_count_per_slot(state, target_epoch)
     expected_subnet = compute_subnet_for_attestation(
         committees_per_slot, data.slot, committee_index
     )
@@ -616,17 +647,29 @@ def validate_beacon_attestation_gossip(
     if target_epoch != compute_epoch_at_slot(data.slot):
         raise GossipReject("attestation epoch does not match target epoch")
 
-    # [REJECT] The attester is a member of the committee
+    # [New in PQ]
+    # [REJECT] The aggregation bits have one bit for each member of the committee
     committee = get_beacon_committee(state, data.slot, committee_index)
-    if attester_index not in committee:
-        raise GossipReject("attester is not a member of the committee")
+    if len(attestation.aggregation_bits) != len(committee):
+        raise GossipReject("aggregation bits length does not match committee size")
+
+    # [New in PQ]
+    # [REJECT] The attestation has at least one attester
+    indexed_attestation = get_indexed_attestation(state, attestation)
+    if len(indexed_attestation.attesting_indices) == 0:
+        raise GossipReject("attestation has no attesters")
 
     # [Modified in PQ]
-    # [REJECT] The attestation signature is valid
-    pubkey = get_validator_xmss_pubkey(state, attester_index)
-    domain = get_domain(state, DOMAIN_BEACON_ATTESTER, target_epoch)
-    signing_root = compute_signing_root(data, domain)
-    if not xmss_verify(pubkey, signing_root, attestation.signature):
+    # [IGNORE] No other valid attestation seen for this slot and node operator
+    pubkey = get_validator_xmss_pubkey(state, indexed_attestation.attesting_indices[0])
+    attestation_slot_key = (data.slot, pubkey)
+    if attestation_slot_key in seen.attestation_node_operator_slots:
+        raise GossipIgnore("already seen attestation for this slot and node operator")
+
+    # [Modified in PQ]
+    # [REJECT] The attesters are under the control of one node operator, and
+    # its signature is valid
+    if not is_valid_indexed_attestation(state, indexed_attestation):
         raise GossipReject("invalid attestation signature")
 
     # [REJECT] The attestation's target block is an ancestor of the LMD vote block
@@ -645,5 +688,5 @@ def validate_beacon_attestation_gossip(
     verify_attestation_payload_status(store, data, block_payload_statuses)
 
     # Mark this attestation as seen
-    seen.attestation_validator_epochs.add(attestation_epoch_key)
+    seen.attestation_node_operator_slots.add(attestation_slot_key)
 ```

@@ -22,7 +22,8 @@ Validators and builders registered their XMSS public keys in Heze. Those
 registrations stay in the state, and from the upgrade on every validator and
 builder signature is verified against the registered key. Validators and
 builders keep their indices and their BLS public keys, which name them in
-execution layer requests.
+execution layer requests. The validators that registered the same XMSS public
+key are under the control of one node operator, the holder of that key.
 
 A validator that did not register has no key to sign with. It is exited at the
 upgrade and becomes withdrawable `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`

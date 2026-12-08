@@ -8,12 +8,18 @@ from eth_consensus_specs.test.helpers.constants import (
     PQ,
 )
 from eth_consensus_specs.test.helpers.deposits import prepare_pending_deposit
-from eth_consensus_specs.test.helpers.keys import get_vrf_root, xmss_builder_pubkeys, xmss_pubkeys
+from eth_consensus_specs.test.helpers.keys import (
+    get_vrf_root,
+    node_operator_xmss_pubkey,
+    xmss_builder_pubkeys,
+    xmss_pubkeys,
+)
 from eth_consensus_specs.test.helpers.pq.fork import (
     PQ_FORK_TEST_META_TAGS,
     register_builder_xmss_pubkeys,
     register_xmss_pubkeys,
     run_fork_test,
+    set_node_operator,
 )
 from eth_consensus_specs.test.helpers.state import (
     next_epoch,
@@ -34,7 +40,7 @@ def test_fork_all_registered(spec, phases, state):
     post_spec = phases[PQ]
     for index, validator in enumerate(post_state.validators):
         assert validator.pubkey == state.validators[index].pubkey
-        assert post_spec.get_validator_xmss_pubkey(post_state, index) == xmss_pubkeys[index]
+        assert post_spec.get_validator_xmss_pubkey(post_state, index) == node_operator_xmss_pubkey
         assert post_spec.get_validator_vrf_root(post_state, index) == get_vrf_root(index)
         assert validator.exit_epoch == post_spec.FAR_FUTURE_EPOCH
     assert len(post_state.builders) > 0
@@ -120,7 +126,7 @@ def test_fork_builder_shares_validator_pubkey(spec, phases, state):
     post_state = yield from run_fork_test(phases[PQ], state)
 
     post_spec = phases[PQ]
-    assert post_spec.get_validator_xmss_pubkey(post_state, 0) == xmss_pubkeys[0]
+    assert post_spec.get_validator_xmss_pubkey(post_state, 0) == node_operator_xmss_pubkey
     assert post_spec.get_builder_xmss_pubkey(post_state, 0) == xmss_builder_pubkeys[0]
     assert post_state.validators[0].exit_epoch == post_spec.FAR_FUTURE_EPOCH
     assert post_state.builders[0].withdrawable_epoch == post_spec.FAR_FUTURE_EPOCH
@@ -176,15 +182,20 @@ def test_fork_partially_registered(spec, phases, state):
 def test_fork_registrations_out_of_index_order(spec, phases, state):
     """
     Registrations made in an order other than that of the validator indices
-    still give each validator its own key.
+    still give each validator the key of its node operator and its own VRF
+    root.
     """
     register_xmss_pubkeys(spec, state, reversed(range(len(state.validators))))
+    other_indices = [1, 2]
+    set_node_operator(spec, state, other_indices, xmss_pubkeys[1])
     post_state = yield from run_fork_test(phases[PQ], state)
 
     post_spec = phases[PQ]
     for index in range(len(post_state.validators)):
-        assert post_spec.get_validator_xmss_pubkey(post_state, index) == xmss_pubkeys[index]
+        pubkey = xmss_pubkeys[1] if index in other_indices else node_operator_xmss_pubkey
+        assert post_spec.get_validator_xmss_pubkey(post_state, index) == pubkey
         assert post_spec.get_validator_vrf_root(post_state, index) == get_vrf_root(index)
+    assert post_spec.get_node_operator_validator_indices(post_state, xmss_pubkeys[1]) == [2, 1]
 
 
 @with_phases(phases=[HEZE], other_phases=[PQ])
